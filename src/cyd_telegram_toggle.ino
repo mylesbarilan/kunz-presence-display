@@ -999,8 +999,8 @@ void printerStatus(const PrinterInfo& p, char* buf, size_t n, uint16_t& col) {
   }
   else if (!strcmp(p.state, "error"))      { snprintf(buf, n, "error"); col = TFT_RED; }
   else if (!strcmp(p.state, "klipper"))    { snprintf(buf, n, "not ready"); col = TFT_RED; }
-  else if (!strcmp(p.state, "offline"))    { snprintf(buf, n, "offline"); col = TFT_DARKGREY; }
-  else                                     { snprintf(buf, n, "%s", p.state); col = TFT_DARKGREY; }
+  else if (!strcmp(p.state, "offline"))    { snprintf(buf, n, "offline"); col = 0xBDF7; }   // light grey: readable on this panel
+  else                                     { snprintf(buf, n, "%s", p.state); col = 0xBDF7; }
 }
 
 void drawPrinterRow(int i) {
@@ -1132,6 +1132,16 @@ void pickerTouch(int x, int y) {
   else openUntilMin = -2;
   Serial.printf("[KX] open until: %s\n", currentNote().c_str());
   exitToMain();
+  // Telegram follow-up to the "open" message, e.g. "Open until 22:00 ⏰"
+  String tg;
+  if (openUntilMin == -2) tg = "Open late tonight \xF0\x9F\x8C\x99";                 // 🌙
+  else { char b[40]; snprintf(b, sizeof(b), "Open until %02d:%02d \xE2\x8F\xB0",       // ⏰
+                              (openUntilMin / 60) % 24, openUntilMin % 60); tg = b; }
+  showNotification("Sending to Telegram...", TFT_NAVY);
+  bool ok = sendTelegramAllChats(tg);
+  showNotification(ok ? "Sent!" : "Send failed!", ok ? 0x0340 : TFT_MAROON);
+  delay(900);
+  drawFrame(toggleState); invalidateLiveCache(); updateLiveZones();
   if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
 }
 
@@ -1231,6 +1241,28 @@ void checklistTouch(int x, int y) {
     drawCheckRow(i, items[i]);
     uiModeAt = millis();
   }
+}
+
+// Send to every configured chat. Unlike sendTelegram(), this does NOT store the text as the
+// last state message (the box restores OPEN/CLOSED from that on boot).
+bool sendTelegramAllChats(const String& text) {
+  if (!bot) return false;
+  String ids = String(cfgChatIds);
+  bool anyOk = false;
+  int start = 0;
+  while (true) {
+    int comma = ids.indexOf(',', start);
+    String id = ids.substring(start, comma == -1 ? ids.length() : comma);
+    id.trim();
+    if (id.length() > 0) {
+      bool ok = bot->sendMessage(id.c_str(), text, "");
+      Serial.printf("[KX] TG %s → %s\n", ok ? "OK" : "FAILED", id.c_str());
+      anyOk |= ok;
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+  return anyOk;
 }
 
 // ── still-open reminder ───────────────────────
