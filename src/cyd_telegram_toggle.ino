@@ -187,17 +187,25 @@ char cfgPrinters[200];
 char cfgChecklist[200];
 int  cfgRemindHour = KX_DEFAULT_REMIND_HR;
 
-int  openUntilMin  = -1;   // minutes after midnight (0..1440), -1 = not set, -2 = "late"
+// "open until …": a time, a part of the day, or "late"; expires at untilEpoch
+enum UntilKind { UK_NONE, UK_TIME, UK_MORNING, UK_AFTERNOON, UK_EVENING, UK_LATE };
+UntilKind untilKind  = UK_NONE;
+int       untilMin   = 0;     // HH*60+MM shown for UK_TIME
+time_t    untilEpoch = 0;     // when the choice runs out (0 = until the switch goes CLOSED)
+int       pickMin[3];         // picker: times 2 h apart from now
+time_t    pickEpoch[3];
+int       pickCount  = 0;
+UntilKind pickPeriod = UK_LATE;
+int       customMin  = 0;     // custom time, minutes from today's midnight (may pass 1440)
 bool          awayActive  = false;   // "back in …": someone stepped out, space still OPEN
 unsigned long awayUntilMs = 0;       // millis() when they are due back
 char          awayAt[8]   = "";      // "19:05" (empty without a clock)
 int           awayMins    = 0;
-int  pickerOpts[3] = {-1, -1, -1};
 bool checkTicked[8];
 int  checkCount    = 0;
 int  remindedYday  = -1;   // day of year the reminder was sent (once per night)
 
-enum UiMode { UI_MAIN, UI_PICKER, UI_CHECKLIST, UI_REMINDER };
+enum UiMode { UI_MAIN, UI_PICKER, UI_CUSTOM, UI_CHECKLIST, UI_REMINDER };
 UiMode uiMode = UI_MAIN;
 unsigned long uiModeAt = 0;
 bool dimmed = false;
@@ -1028,21 +1036,26 @@ void drawPrinterPanel() {
 }
 
 // ── "open until" ──────────────────────────────
-int nowMinutes() {
-  if (!(ntpSynced && isTimeValid())) return -1;
+bool clockOk() { return ntpSynced && isTimeValid(); }
+
+time_t todayMidnight() {
   time_t now = time(nullptr);
   struct tm* t = localtime(&now);
-  return t->tm_hour * 60 + t->tm_min;
+  return now - (t->tm_hour * 3600 + t->tm_min * 60 + t->tm_sec);
 }
 
-// Evening logic: times before 06:00 count as "after midnight" of the same evening.
-static int eveningMin(int m) { return m < 360 ? m + 1440 : m; }
-
 bool untilPassed() {
-  if (openUntilMin < 0) return false;
-  int now = nowMinutes();
-  if (now < 0) return false;
-  return eveningMin(now) >= eveningMin(openUntilMin);
+  if (untilKind == UK_NONE || untilKind == UK_LATE || untilEpoch == 0 || !clockOk()) return false;
+  return time(nullptr) >= untilEpoch;
+}
+
+const char* periodWord(UntilKind k) {
+  switch (k) {
+    case UK_MORNING:   return "morning";
+    case UK_AFTERNOON: return "afternoon";
+    case UK_EVENING:   return "evening";
+    default:           return "late";
+  }
 }
 
 String currentNote() {
@@ -1052,13 +1065,18 @@ String currentNote() {
     else snprintf(b, sizeof(b), "back in %d min", awayMins);
     return b;
   }
-  if (openUntilMin == -2) return "open late";
-  if (openUntilMin >= 0 && !untilPassed()) {
-    char b[24]; snprintf(b, sizeof(b), "open until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
-    return b;
+  if (!untilPassed()) {
+    char b[32];
+    switch (untilKind) {
+      case UK_TIME:      snprintf(b, sizeof(b), "open until %02d:%02d", untilMin / 60, untilMin % 60); return b;
+      case UK_MORNING:   case UK_AFTERNOON: case UK_EVENING:
+                         snprintf(b, sizeof(b), "open this %s", periodWord(untilKind)); return b;
+      case UK_LATE:      return "open late";
+      default: break;
+    }
   }
   char note[32] = "open now";
-  if (ntpSynced && isTimeValid() && toggledAt != 0) {
+  if (clockOk() && toggledAt != 0) {
     time_t since = time(nullptr) - (time_t)((millis() - toggledAt) / 1000UL);
     struct tm* t = localtime(&since);
     if (t) strftime(note, sizeof(note), "open since %H:%M", t);
@@ -1067,13 +1085,14 @@ String currentNote() {
 }
 
 void drawUntilLabel() {
-  char b[20];
+  char b[24];
   uint16_t col = TFT_WHITE;
   if (awayActive) {
     if (awayAt[0]) snprintf(b, sizeof(b), "back %s", awayAt); else snprintf(b, sizeof(b), "back in %dm", awayMins);
     col = TFT_YELLOW;
-  } else if (openUntilMin == -2) snprintf(b, sizeof(b), "open late");
-  else if (openUntilMin >= 0) snprintf(b, sizeof(b), "until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
+  } else if (untilKind == UK_TIME)  snprintf(b, sizeof(b), "until %02d:%02d", untilMin / 60, untilMin % 60);
+  else if (untilKind == UK_LATE)    snprintf(b, sizeof(b), "open late");
+  else if (untilKind != UK_NONE)    snprintf(b, sizeof(b), "this %s", periodWord(untilKind));
   else return;
   tft.setTextDatum(TR_DATUM);
   tft.setTextColor(col, COL_ON_BADGE);
@@ -1081,21 +1100,57 @@ void drawUntilLabel() {
   tft.setTextDatum(TL_DATUM);
 }
 
+// Times every 2 h starting about 2 h from now (06:00 → 08:00 10:00 12:00; 12:10 → 14:00 16:00 18:00),
+// plus the part of the day: morning (to 12:00), afternoon (to 18:00), evening (to 23:00), else late.
 void computePickerOptions() {
-  static const int hours[] = {18, 20, 22, 24, 26};   // 24 = 00:00, 26 = 02:00
-  int now = nowMinutes();
-  int n = now < 0 ? -1 : eveningMin(now);
-  int k = 0;
-  for (int i = 0; i < 5 && k < 3; i++) {
-    int hm = hours[i] * 60;
-    if (n < 0 ? hours[i] >= 20 : hm >= n + 45) pickerOpts[k++] = hm % 1440;
+  pickCount = 0;
+  pickPeriod = UK_LATE;
+  if (!clockOk()) return;
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  int nowMin = t->tm_hour * 60 + t->tm_min;
+  int first = ((nowMin + 120 + 30) / 60) * 60;         // now + 2 h, to the nearest hour
+  time_t mid = todayMidnight();
+  for (int i = 0; i < 3; i++) {
+    int m = first + i * 120;
+    pickMin[i]   = m % 1440;
+    pickEpoch[i] = mid + (time_t)m * 60;
+    pickCount++;
   }
-  while (k < 3) pickerOpts[k++] = -1;
+  int h = t->tm_hour;
+  pickPeriod = (h >= 5 && h < 11) ? UK_MORNING : (h >= 11 && h < 16) ? UK_AFTERNOON
+             : (h >= 16 && h < 21) ? UK_EVENING : UK_LATE;
+  customMin = ((nowMin + 120 + 7) / 15) * 15;         // custom starts at now + 2 h, 15-min steps
 }
 
-// Picker: two rows of 4 buttons under the OPEN badge
-//   "Open until?"  [20:00] [22:00] [00:00] [late]
-//   "Back in..."   [15 min] [30 min] [1 hour] [< back]   (last one is "I'm back" while away)
+time_t periodEnd(UntilKind k) {
+  time_t mid = todayMidnight();
+  switch (k) {
+    case UK_MORNING:   return mid + 12 * 3600;
+    case UK_AFTERNOON: return mid + 18 * 3600;
+    case UK_EVENING:   return mid + 23 * 3600;
+    default:           return 0;                        // late: until the switch goes CLOSED
+  }
+}
+
+String untilTelegram() {
+  char b[48];
+  switch (untilKind) {
+    case UK_TIME:      snprintf(b, sizeof(b), "Open until %02d:%02d \xE2\x8F\xB0", untilMin / 60, untilMin % 60); return b;  // ⏰
+    case UK_MORNING:   return "Open this morning \xE2\x98\x80\xEF\xB8\x8F";            // ☀️
+    case UK_AFTERNOON: return "Open this afternoon \xF0\x9F\x8C\xA4\xEF\xB8\x8F";      // 🌤️
+    case UK_EVENING:   return "Open this evening \xF0\x9F\x8C\x86";                    // 🌆
+    case UK_LATE:      return "Open late tonight \xF0\x9F\x8C\x99";                    // 🌙
+    default:           return "";
+  }
+}
+
+// Picker under the OPEN badge:
+//   "Open until?"  [14:00] [16:00] [18:00] [afternoon] [custom]     (5 buttons)
+//   "Back in..."   [15 min] [30 min] [1 hour] [< back]               (4 buttons; "I'm back" during a break)
+#define PK1_W    60
+#define PK1_GAP  62
+#define PK1_X     6
 #define PK_W     70
 #define PK_GAP   76
 #define PK_Y1   142
@@ -1103,13 +1158,13 @@ void computePickerOptions() {
 #define PK_H     34
 static const int AWAY_MINS[3] = {15, 30, 60};
 
-void drawPickButton(int i, int y, const char* lbl, int font, uint16_t border) {
-  int x = 10 + i * PK_GAP;
-  tft.fillRoundRect(x, y, PK_W, PK_H, 6, 0x18E3);
-  tft.drawRoundRect(x, y, PK_W, PK_H, 6, border);
+void drawButton(int x, int y, int w, int h, const char* lbl, int font, uint16_t border) {
+  tft.fillRoundRect(x, y, w, h, 6, 0x18E3);
+  tft.drawRoundRect(x, y, w, h, 6, border);
+  if (tft.textWidth(lbl, font) > w - 6) font = (font == 4) ? 2 : 1;   // too wide: smaller font
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(TFT_WHITE, 0x18E3);
-  tft.drawString(lbl, x + PK_W / 2, y + PK_H / 2 + 1, font);
+  tft.drawString(lbl, x + w / 2, y + h / 2 + 1, font);
   tft.setTextDatum(TL_DATUM);
 }
 
@@ -1118,18 +1173,45 @@ void drawPicker() {
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_WHITE, COL_BG);
   tft.drawString("Open until?", 12, PK_Y1 - 18, 2);
-  for (int i = 0; i < 3; i++) {
-    if (pickerOpts[i] < 0) continue;
-    char lbl[8]; snprintf(lbl, sizeof(lbl), "%02d:%02d", pickerOpts[i] / 60, pickerOpts[i] % 60);
-    drawPickButton(i, PK_Y1, lbl, 4, TFT_CYAN);
+  for (int i = 0; i < pickCount; i++) {
+    char lbl[8]; snprintf(lbl, sizeof(lbl), "%02d:%02d", pickMin[i] / 60, pickMin[i] % 60);
+    drawButton(PK1_X + i * PK1_GAP, PK_Y1, PK1_W, PK_H, lbl, 2, TFT_CYAN);
   }
-  drawPickButton(3, PK_Y1, "late", 4, TFT_CYAN);
+  drawButton(PK1_X + 3 * PK1_GAP, PK_Y1, PK1_W, PK_H, periodWord(pickPeriod), 2, TFT_CYAN);
+  if (clockOk()) drawButton(PK1_X + 4 * PK1_GAP, PK_Y1, PK1_W, PK_H, "custom", 2, TFT_LIGHTGREY);
   tft.setTextColor(TFT_WHITE, COL_BG);
   tft.drawString("Back in...", 12, PK_Y2 - 18, 2);
-  drawPickButton(0, PK_Y2, "15 min", 2, TFT_YELLOW);
-  drawPickButton(1, PK_Y2, "30 min", 2, TFT_YELLOW);
-  drawPickButton(2, PK_Y2, "1 hour", 2, TFT_YELLOW);
-  drawPickButton(3, PK_Y2, awayActive ? "I'm back" : "< back", 2, awayActive ? TFT_GREEN : TFT_LIGHTGREY);
+  drawButton(10 + 0 * PK_GAP, PK_Y2, PK_W, PK_H, "15 min", 2, TFT_YELLOW);
+  drawButton(10 + 1 * PK_GAP, PK_Y2, PK_W, PK_H, "30 min", 2, TFT_YELLOW);
+  drawButton(10 + 2 * PK_GAP, PK_Y2, PK_W, PK_H, "1 hour", 2, TFT_YELLOW);
+  drawButton(10 + 3 * PK_GAP, PK_Y2, PK_W, PK_H, awayActive ? "I'm back" : "< back", 2,
+             awayActive ? TFT_GREEN : TFT_LIGHTGREY);
+}
+
+// Custom time: [cancel] [ 21:30 ] [OK]  /  [-1h] [-15m] [+15m] [+1h]
+#define CU_Y1 142
+#define CU_Y2 196
+#define CU_H   38
+
+void drawCustomTime() {
+  tft.fillRoundRect(96, CU_Y1, 128, CU_H, 6, COL_TOPBAR);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_TOPBAR);
+  char b[8]; snprintf(b, sizeof(b), "%02d:%02d", (customMin / 60) % 24, customMin % 60);
+  tft.drawString(b, 160, CU_Y1 + CU_H / 2 + 1, 4);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void drawCustom() {
+  tft.fillRect(0, Y_ELAPSED_TOP + 12, SCREEN_W, SCREEN_H - (Y_ELAPSED_TOP + 12), COL_BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  tft.drawString("Open until (set the time)", 12, CU_Y1 - 18, 2);
+  drawButton(10,  CU_Y1, 78, CU_H, "cancel", 2, TFT_LIGHTGREY);
+  drawButton(232, CU_Y1, 78, CU_H, "OK", 4, TFT_GREEN);
+  drawCustomTime();
+  const char* adj[4] = {"-1h", "-15m", "+15m", "+1h"};
+  for (int i = 0; i < 4; i++) drawButton(10 + i * PK_GAP, CU_Y2, PK_W, CU_H, adj[i], 4, TFT_CYAN);
 }
 
 void exitToMain() {
@@ -1163,23 +1245,28 @@ void announce(const String& tg) {
   if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
 }
 
+void chooseUntil(UntilKind k, int minOfDay, time_t epoch) {
+  untilKind  = k;
+  untilMin   = minOfDay;
+  untilEpoch = epoch;
+  awayActive = false;                          // choosing a closing time means someone is here
+  Serial.printf("[KX] %s\n", currentNote().c_str());
+  announce(untilTelegram());
+}
+
 void pickerTouch(int x, int y) {
-  int idx = (x - 10) / PK_GAP;
-  if (idx < 0 || idx > 3) return;
   bool row1 = y >= PK_Y1 - 6 && y <= PK_Y1 + PK_H + 6;
   bool row2 = y >= PK_Y2 - 6 && y <= PK_Y2 + PK_H + 6;
 
-  if (row1) {                                   // open until …
-    if (idx < 3) { if (pickerOpts[idx] < 0) return; openUntilMin = pickerOpts[idx]; }
-    else openUntilMin = -2;
-    awayActive = false;                         // choosing a closing time means someone is here
-    Serial.printf("[KX] %s\n", currentNote().c_str());
-    String tg;
-    if (openUntilMin == -2) tg = "Open late tonight \xF0\x9F\x8C\x99";                  // 🌙
-    else { char b[40]; snprintf(b, sizeof(b), "Open until %02d:%02d \xE2\x8F\xB0",        // ⏰
-                                (openUntilMin / 60) % 24, openUntilMin % 60); tg = b; }
-    announce(tg);
+  if (row1) {
+    int idx = (x - PK1_X) / PK1_GAP;
+    if (idx < 0 || idx > 4) return;
+    if (idx < 3) { if (idx >= pickCount) return; chooseUntil(UK_TIME, pickMin[idx], pickEpoch[idx]); }
+    else if (idx == 3) chooseUntil(pickPeriod, 0, periodEnd(pickPeriod));
+    else if (clockOk()) { uiMode = UI_CUSTOM; uiModeAt = millis(); drawCustom(); }
   } else if (row2) {
+    int idx = (x - 10) / PK_GAP;
+    if (idx < 0 || idx > 3) return;
     if (idx == 3) {                             // "< back" closes the picker; "I'm back" ends the break
       if (!awayActive) { exitToMain(); return; }
       awayActive = false;
@@ -1191,7 +1278,7 @@ void pickerTouch(int x, int y) {
     awayUntilMs = millis() + (unsigned long)awayMins * 60000UL;
     awayActive = true;
     awayAt[0] = '\0';
-    if (ntpSynced && isTimeValid()) {
+    if (clockOk()) {
       time_t back = time(nullptr) + awayMins * 60;
       struct tm* t = localtime(&back);
       if (t) strftime(awayAt, sizeof(awayAt), "%H:%M", t);
@@ -1201,6 +1288,28 @@ void pickerTouch(int x, int y) {
     if (awayAt[0]) snprintf(b, sizeof(b), "Stepped out, back at %s \xE2\x8F\xB3", awayAt);           // ⏳
     else snprintf(b, sizeof(b), "Stepped out, back in %d min \xE2\x8F\xB3", awayMins);
     announce(b);
+  }
+}
+
+void customTouch(int x, int y) {
+  uiModeAt = millis();
+  if (y >= CU_Y1 - 6 && y <= CU_Y1 + CU_H + 6) {
+    if (x < 92) { uiMode = UI_PICKER; drawPicker(); return; }            // cancel → back to the picker
+    if (x > 228) {                                                         // OK
+      chooseUntil(UK_TIME, customMin % 1440, todayMidnight() + (time_t)customMin * 60);
+      return;
+    }
+  } else if (y >= CU_Y2 - 6 && y <= CU_Y2 + CU_H + 6) {
+    static const int delta[4] = {-60, -15, 15, 60};
+    int idx = (x - 10) / PK_GAP;
+    if (idx < 0 || idx > 3) return;
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    int nowMin = t->tm_hour * 60 + t->tm_min;
+    customMin += delta[idx];
+    if (customMin < nowMin + 15) customMin = ((nowMin + 15 + 14) / 15) * 15;   // at least 15 min ahead
+    if (customMin > nowMin + 24 * 60) customMin = nowMin + 24 * 60;           // at most a day ahead
+    drawCustomTime();
   }
 }
 
@@ -1367,6 +1476,7 @@ void checkReminder() {
 void handleTouch(int x, int y) {
   switch (uiMode) {
     case UI_PICKER:    pickerTouch(x, y); break;
+    case UI_CUSTOM:    customTouch(x, y); break;
     case UI_CHECKLIST: checklistTouch(x, y); break;
     case UI_REMINDER:  exitToMain(); break;
     case UI_MAIN:
@@ -1376,7 +1486,7 @@ void handleTouch(int x, int y) {
 }
 
 void onToggled(bool nowOpen) {
-  openUntilMin = -1;
+  untilKind = UK_NONE;
   awayActive = false;
   if (nowOpen) enterPicker();
   else enterChecklist();
@@ -1402,6 +1512,7 @@ void kunzExtrasTick() {
 
   // views time out back to the main screen; keep the screen awake while one is up
   if (uiMode == UI_PICKER    && now - uiModeAt > 45000UL)  exitToMain();
+  if (uiMode == UI_CUSTOM    && now - uiModeAt > 60000UL)  exitToMain();
   if (uiMode == UI_CHECKLIST && now - uiModeAt > 120000UL) exitToMain();
   if (uiMode != UI_MAIN) lastActivityAt = now;
 
@@ -1420,7 +1531,7 @@ void kunzExtrasTick() {
   // printer status: one printer every 10 s, round robin
   static unsigned long lastPoll = 0;
   static int nextPrinter = 0;
-  if (printerCount > 0 && (uiMode == UI_MAIN || uiMode == UI_PICKER) && now - lastPoll >= 10000UL) {
+  if (printerCount > 0 && (uiMode == UI_MAIN || uiMode == UI_PICKER || uiMode == UI_CUSTOM) && now - lastPoll >= 10000UL) {
     lastPoll = now;
     int i = nextPrinter;
     nextPrinter = (nextPrinter + 1) % printerCount;
@@ -1436,8 +1547,8 @@ void kunzExtrasTick() {
   }
 
   // the "open until" time has passed: back to "open since …" on the screen and on kunz.im
-  if (toggleState && openUntilMin >= 0 && untilPassed()) {
-    openUntilMin = -1;
+  if (toggleState && untilPassed()) {
+    untilKind = UK_NONE;
     if (uiMode == UI_MAIN) { drawFrame(toggleState); invalidateLiveCache(); updateLiveZones(); }
     if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
   }
@@ -1682,7 +1793,7 @@ void loop() {
   static unsigned long lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
-    if (uiMode == UI_MAIN || uiMode == UI_PICKER) updateLiveZones();
+    if (uiMode == UI_MAIN || uiMode == UI_PICKER || uiMode == UI_CUSTOM) updateLiveZones();
   }
 
   // Printers, touch, "open until" picker, closing checklist, still-open reminder
