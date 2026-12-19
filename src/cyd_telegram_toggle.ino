@@ -188,6 +188,10 @@ char cfgChecklist[200];
 int  cfgRemindHour = KX_DEFAULT_REMIND_HR;
 
 int  openUntilMin  = -1;   // minutes after midnight (0..1440), -1 = not set, -2 = "late"
+bool          awayActive  = false;   // "back in …": someone stepped out, space still OPEN
+unsigned long awayUntilMs = 0;       // millis() when they are due back
+char          awayAt[8]   = "";      // "19:05" (empty without a clock)
+int           awayMins    = 0;
 int  pickerOpts[3] = {-1, -1, -1};
 bool checkTicked[8];
 int  checkCount    = 0;
@@ -1042,6 +1046,12 @@ bool untilPassed() {
 }
 
 String currentNote() {
+  if (awayActive) {
+    char b[32];
+    if (awayAt[0]) snprintf(b, sizeof(b), "back at %s", awayAt);
+    else snprintf(b, sizeof(b), "back in %d min", awayMins);
+    return b;
+  }
   if (openUntilMin == -2) return "open late";
   if (openUntilMin >= 0 && !untilPassed()) {
     char b[24]; snprintf(b, sizeof(b), "open until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
@@ -1057,12 +1067,16 @@ String currentNote() {
 }
 
 void drawUntilLabel() {
-  if (openUntilMin == -1) return;
   char b[20];
-  if (openUntilMin == -2) snprintf(b, sizeof(b), "open late");
-  else snprintf(b, sizeof(b), "until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
+  uint16_t col = TFT_WHITE;
+  if (awayActive) {
+    if (awayAt[0]) snprintf(b, sizeof(b), "back %s", awayAt); else snprintf(b, sizeof(b), "back in %dm", awayMins);
+    col = TFT_YELLOW;
+  } else if (openUntilMin == -2) snprintf(b, sizeof(b), "open late");
+  else if (openUntilMin >= 0) snprintf(b, sizeof(b), "until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
+  else return;
   tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(TFT_WHITE, COL_ON_BADGE);
+  tft.setTextColor(col, COL_ON_BADGE);
   tft.drawString(b, SCREEN_W - 22, Y_BADGE_TOP + Y_BADGE_H - 20, 2);
   tft.setTextDatum(TL_DATUM);
 }
@@ -1079,31 +1093,43 @@ void computePickerOptions() {
   while (k < 3) pickerOpts[k++] = -1;
 }
 
-#define PK_Y   152
-#define PK_H    46
-#define PK_W    70
-#define PK_GAP  76
+// Picker: two rows of 4 buttons under the OPEN badge
+//   "Open until?"  [20:00] [22:00] [00:00] [late]
+//   "Back in..."   [15 min] [30 min] [1 hour] [< back]   (last one is "I'm back" while away)
+#define PK_W     70
+#define PK_GAP   76
+#define PK_Y1   142
+#define PK_Y2   202
+#define PK_H     34
+static const int AWAY_MINS[3] = {15, 30, 60};
+
+void drawPickButton(int i, int y, const char* lbl, int font, uint16_t border) {
+  int x = 10 + i * PK_GAP;
+  tft.fillRoundRect(x, y, PK_W, PK_H, 6, 0x18E3);
+  tft.drawRoundRect(x, y, PK_W, PK_H, 6, border);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, 0x18E3);
+  tft.drawString(lbl, x + PK_W / 2, y + PK_H / 2 + 1, font);
+  tft.setTextDatum(TL_DATUM);
+}
 
 void drawPicker() {
   tft.fillRect(0, Y_ELAPSED_TOP + 12, SCREEN_W, SCREEN_H - (Y_ELAPSED_TOP + 12), COL_BG);
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_WHITE, COL_BG);
-  tft.drawString("Open until? (tap)", 12, 128, 2);
-  for (int i = 0; i < 4; i++) {
-    int x = 10 + i * PK_GAP;
-    char lbl[8];
-    if (i < 3) { if (pickerOpts[i] < 0) continue; snprintf(lbl, sizeof(lbl), "%02d:%02d", pickerOpts[i] / 60, pickerOpts[i] % 60); }
-    else strcpy(lbl, "late");
-    tft.fillRoundRect(x, PK_Y, PK_W, PK_H, 6, 0x18E3);
-    tft.drawRoundRect(x, PK_Y, PK_W, PK_H, 6, TFT_CYAN);
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(TFT_WHITE, 0x18E3);
-    tft.drawString(lbl, x + PK_W / 2, PK_Y + PK_H / 2, 4);
+  tft.drawString("Open until?", 12, PK_Y1 - 18, 2);
+  for (int i = 0; i < 3; i++) {
+    if (pickerOpts[i] < 0) continue;
+    char lbl[8]; snprintf(lbl, sizeof(lbl), "%02d:%02d", pickerOpts[i] / 60, pickerOpts[i] % 60);
+    drawPickButton(i, PK_Y1, lbl, 4, TFT_CYAN);
   }
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(TFT_DARKGREY, COL_BG);
-  tft.drawString("no tap: kunz.im shows \"open since\"", 12, PK_Y + PK_H + 8, 1);
-  tft.drawString("tap OPEN later to change", 12, PK_Y + PK_H + 20, 1);
+  drawPickButton(3, PK_Y1, "late", 4, TFT_CYAN);
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  tft.drawString("Back in...", 12, PK_Y2 - 18, 2);
+  drawPickButton(0, PK_Y2, "15 min", 2, TFT_YELLOW);
+  drawPickButton(1, PK_Y2, "30 min", 2, TFT_YELLOW);
+  drawPickButton(2, PK_Y2, "1 hour", 2, TFT_YELLOW);
+  drawPickButton(3, PK_Y2, awayActive ? "I'm back" : "< back", 2, awayActive ? TFT_GREEN : TFT_LIGHTGREY);
 }
 
 void exitToMain() {
@@ -1124,25 +1150,58 @@ void enterPicker() {
   drawPicker();
 }
 
+// Telegram + kunz.im after a choice; shows "Sending…" / "Sent!" on the main screen
+void announce(const String& tg) {
+  exitToMain();
+  if (tg.length()) {
+    showNotification("Sending to Telegram...", TFT_NAVY);
+    bool ok = sendTelegramAllChats(tg);
+    showNotification(ok ? "Sent!" : "Send failed!", ok ? 0x0340 : TFT_MAROON);
+    delay(900);
+    drawFrame(toggleState); invalidateLiveCache(); updateLiveZones();
+  }
+  if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+}
+
 void pickerTouch(int x, int y) {
-  if (y < PK_Y - 6 || y > PK_Y + PK_H + 6) return;
   int idx = (x - 10) / PK_GAP;
   if (idx < 0 || idx > 3) return;
-  if (idx < 3) { if (pickerOpts[idx] < 0) return; openUntilMin = pickerOpts[idx]; }
-  else openUntilMin = -2;
-  Serial.printf("[KX] open until: %s\n", currentNote().c_str());
-  exitToMain();
-  // Telegram follow-up to the "open" message, e.g. "Open until 22:00 ⏰"
-  String tg;
-  if (openUntilMin == -2) tg = "Open late tonight \xF0\x9F\x8C\x99";                 // 🌙
-  else { char b[40]; snprintf(b, sizeof(b), "Open until %02d:%02d \xE2\x8F\xB0",       // ⏰
-                              (openUntilMin / 60) % 24, openUntilMin % 60); tg = b; }
-  showNotification("Sending to Telegram...", TFT_NAVY);
-  bool ok = sendTelegramAllChats(tg);
-  showNotification(ok ? "Sent!" : "Send failed!", ok ? 0x0340 : TFT_MAROON);
-  delay(900);
-  drawFrame(toggleState); invalidateLiveCache(); updateLiveZones();
-  if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+  bool row1 = y >= PK_Y1 - 6 && y <= PK_Y1 + PK_H + 6;
+  bool row2 = y >= PK_Y2 - 6 && y <= PK_Y2 + PK_H + 6;
+
+  if (row1) {                                   // open until …
+    if (idx < 3) { if (pickerOpts[idx] < 0) return; openUntilMin = pickerOpts[idx]; }
+    else openUntilMin = -2;
+    awayActive = false;                         // choosing a closing time means someone is here
+    Serial.printf("[KX] %s\n", currentNote().c_str());
+    String tg;
+    if (openUntilMin == -2) tg = "Open late tonight \xF0\x9F\x8C\x99";                  // 🌙
+    else { char b[40]; snprintf(b, sizeof(b), "Open until %02d:%02d \xE2\x8F\xB0",        // ⏰
+                                (openUntilMin / 60) % 24, openUntilMin % 60); tg = b; }
+    announce(tg);
+  } else if (row2) {
+    if (idx == 3) {                             // "< back" closes the picker; "I'm back" ends the break
+      if (!awayActive) { exitToMain(); return; }
+      awayActive = false;
+      Serial.println("[KX] back from break");
+      announce("Back \xF0\x9F\x91\x8B");                                                   // 👋
+      return;
+    }
+    awayMins = AWAY_MINS[idx];
+    awayUntilMs = millis() + (unsigned long)awayMins * 60000UL;
+    awayActive = true;
+    awayAt[0] = '\0';
+    if (ntpSynced && isTimeValid()) {
+      time_t back = time(nullptr) + awayMins * 60;
+      struct tm* t = localtime(&back);
+      if (t) strftime(awayAt, sizeof(awayAt), "%H:%M", t);
+    }
+    Serial.printf("[KX] %s\n", currentNote().c_str());
+    char b[64];
+    if (awayAt[0]) snprintf(b, sizeof(b), "Stepped out, back at %s \xE2\x8F\xB3", awayAt);           // ⏳
+    else snprintf(b, sizeof(b), "Stepped out, back in %d min \xE2\x8F\xB3", awayMins);
+    announce(b);
+  }
 }
 
 // ── last-one-out checklist ────────────────────
@@ -1318,6 +1377,7 @@ void handleTouch(int x, int y) {
 
 void onToggled(bool nowOpen) {
   openUntilMin = -1;
+  awayActive = false;
   if (nowOpen) enterPicker();
   else enterChecklist();
 }
@@ -1366,6 +1426,13 @@ void kunzExtrasTick() {
     nextPrinter = (nextPrinter + 1) % printerCount;
     pollPrinter(i);
     drawPrinterRow(i);
+  }
+
+  // the break is over: back to the "until"/"since" text on the screen and on kunz.im
+  if (awayActive && (long)(millis() - awayUntilMs) >= 0) {
+    awayActive = false;
+    if (uiMode == UI_MAIN) { drawFrame(toggleState); invalidateLiveCache(); updateLiveZones(); }
+    if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
   }
 
   // the "open until" time has passed: back to "open since …" on the screen and on kunz.im
