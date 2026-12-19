@@ -162,6 +162,51 @@ static char prevTime[12]    = "";
 static char prevDate[16]    = "";
 static char prevElapsed[32] = "";
 
+// ── Kunz extras: printer status, "open until", closing checklist, still-open reminder ──
+#define MAX_PRINTERS 3
+#define KX_DEFAULT_PRINTERS  "Trident=trident.kunz.im\nVoron 2.4=voron24.kunz.im\nVoron 0=voron0.kunz.im"
+#define KX_DEFAULT_CHECKLIST "Printers off\nLights off\nWindows closed\nDoor locked"
+#define KX_DEFAULT_REMIND_HR 1          // 01:00; -1 = off
+#define Y_PRN_TOP     126               // printer panel: 3 rows of 26 px
+#define PRN_ROW_H      26
+#define COL_WARN      0xFB20            // orange
+
+struct PrinterInfo {
+  char  name[16];
+  char  host[48];
+  char  state[12];     // printing / paused / complete / standby / error / cancelled / offline / klipper
+  float progress;      // 0..1
+  long  leftMin;       // estimated minutes left, -1 unknown
+  float nozzle, bed;   // °C
+  float nozzleT, bedT; // targets
+  bool  polled;
+};
+PrinterInfo printers[MAX_PRINTERS];
+int  printerCount  = 0;
+char cfgPrinters[200];
+char cfgChecklist[200];
+int  cfgRemindHour = KX_DEFAULT_REMIND_HR;
+
+int  openUntilMin  = -1;   // minutes after midnight (0..1440), -1 = not set, -2 = "late"
+int  pickerOpts[3] = {-1, -1, -1};
+bool checkTicked[8];
+int  checkCount    = 0;
+int  remindedYday  = -1;   // day of year the reminder was sent (once per night)
+
+enum UiMode { UI_MAIN, UI_PICKER, UI_CHECKLIST, UI_REMINDER };
+UiMode uiMode = UI_MAIN;
+unsigned long uiModeAt = 0;
+bool dimmed = false;
+
+void loadExtras();
+void saveExtras(const String& printersTxt, const String& checklistTxt, int remindHr);
+void drawPrinterPanel();
+void drawPrinterRow(int i);
+void drawUntilLabel();
+String currentNote();
+void kunzExtrasTick();
+void onToggled(bool nowOpen);
+
 // ─────────────────────────────────────────────
 // Telegram config — NVS persistence
 // ─────────────────────────────────────────────
@@ -212,6 +257,7 @@ void loadConfig() {
   Serial.printf("[CFG] wifiSsid=%s  botToken=%s  chatIds=%s  btnPin=%u  blDimMs=%u  blFull=%u  blDim=%u\n",
                 cfgWifiSsid, cfgBotToken, cfgChatIds, cfgBtnPin, cfgBlDimMs, cfgBlFull, cfgBlDim);
   Serial.printf("[CFG] msgOn=%s  msgOff=%s\n", cfgMsgOn, cfgMsgOff);
+  loadExtras();
 }
 
 void saveConfig(const char* wifiSsid, const char* wifiPass,
@@ -352,6 +398,17 @@ static const char CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
            value="%CFQUEUESEC%" class="mb">
     <p class="hint">How often to periodically push status (10&ndash;3600 s). Also sent immediately on toggle.</p>
 
+    <h2>Kunz extras</h2>
+    <label for="kxp">Printers on the idle screen (Name=host, one per line, max 3)</label>
+    <textarea id="kxp" name="kxPrinters" rows="3" autocomplete="off">%KXPRINTERS%</textarea>
+    <p class="hint">Mainsail/Moonraker hosts on this network, e.g. Trident=trident.kunz.im</p>
+    <label for="kxc">Closing checklist (one item per line, max 8)</label>
+    <textarea id="kxc" name="kxChecklist" rows="4" autocomplete="off">%KXCHECKLIST%</textarea>
+    <p class="hint">Shown when the switch goes to CLOSED, with live warnings for printers still running or hot</p>
+    <label for="kxr">Still-open reminder at (hour 0&ndash;23, empty = off)</label>
+    <input id="kxr" name="kxRemindHr" type="number" min="0" max="23" value="%KXREMINDHR%" class="mb">
+    <p class="hint">If still OPEN at this hour: the screen blinks and the first chat gets &ldquo;still open?&rdquo;</p>
+
     <button type="submit">Save &amp; Restart</button>
   </form>
 </div>
@@ -374,6 +431,9 @@ void handleConfigRoot() {
   page.replace("%CFQUEUEURL%", String(cfgCfQueueUrl));
   page.replace("%CFAPITOKEN%", String(cfgCfApiToken));
   page.replace("%CFQUEUESEC%", String(cfgCfQueueSec));
+  page.replace("%KXPRINTERS%",  String(cfgPrinters));
+  page.replace("%KXCHECKLIST%", String(cfgChecklist));
+  page.replace("%KXREMINDHR%",  cfgRemindHour >= 0 ? String(cfgRemindHour) : String(""));
   webServer.send(200, "text/html", page);
 }
 
@@ -470,6 +530,13 @@ void handleConfigSave() {
   if (cfQueueSec < 10 || cfQueueSec > 3600) {
     webServer.send(400, "text/plain", "CF Queue interval must be 10-3600 s");
     return;
+  }
+
+  if (webServer.hasArg("kxPrinters") || webServer.hasArg("kxChecklist") || webServer.hasArg("kxRemindHr")) {
+    String kxr = webServer.arg("kxRemindHr"); kxr.trim();
+    int remindHr = kxr.length() ? kxr.toInt() : -1;
+    if (remindHr < -1 || remindHr > 23) remindHr = -1;
+    saveExtras(webServer.arg("kxPrinters"), webServer.arg("kxChecklist"), remindHr);
   }
 
   saveConfig(wifiSsid.c_str(), wifiPass.c_str(),
@@ -609,6 +676,9 @@ void drawFrame(bool state) {
   tft.setTextColor(TFT_DARKGREY, COL_BG);
   tft.setCursor(10, Y_ELAPSED_TOP);
   tft.print("Since last toggle:");
+
+  if (state) drawUntilLabel();
+  drawPrinterPanel();
 
   // IP address at bottom — links to web config page
   if (deviceIP.length() > 0) {
@@ -782,14 +852,8 @@ bool sendToCloudflareQueue(bool state) {
   body["service"] = cfgCfSvcName;            // "presence-sensor" for kunz.im
   body["isOpen"]  = state;                   // kunz.im expects a boolean, not "open"/"closed"
   if (state) {
-    // shown in kunz.im's top bar while open, e.g. "open since 18:05"
-    char note[32] = "open now";
-    if (ntpSynced && isTimeValid() && toggledAt != 0) {
-      time_t since = time(nullptr) - (time_t)((millis() - toggledAt) / 1000UL);
-      struct tm* t = localtime(&since);
-      if (t) strftime(note, sizeof(note), "open since %H:%M", t);
-    }
-    body["note"] = note;
+    // shown in kunz.im's top bar while open: "open until 22:00", "open late" or "open since 18:05"
+    body["note"] = currentNote();
   }
   msg["content_type"] = "json";              // Cloudflare accepts "json" or "text"
 
@@ -808,6 +872,478 @@ bool sendToCloudflareQueue(bool state) {
   Serial.printf("[CF] Queue POST status=%s ts=%u → HTTP %d\n",
                 state ? "open" : "closed", (uint32_t)time(nullptr), code);
   return code >= 200 && code < 300;
+}
+
+// ─────────────────────────────────────────────
+// Kunz extras
+//   4. printer status on the idle screen (Moonraker, one printer polled every 10 s)
+//   3. "open until …" picker after opening (touch), sent to kunz.im as the note
+//   1. last-one-out checklist after closing, with live warnings for printers still running or hot
+//   2. still-open reminder at a set hour (screen + LED blink, Telegram to the first chat)
+// Settings live in NVS namespace "kunzx" (printers, checklist, remindHr), edited on the config page.
+// ─────────────────────────────────────────────
+
+static void copyStr(char* dst, size_t n, String v) { v.replace("\r", ""); v.toCharArray(dst, n); }
+
+void parsePrinters() {
+  printerCount = 0;
+  String t = String(cfgPrinters);
+  int pos = 0;
+  while (pos <= (int)t.length() && printerCount < MAX_PRINTERS) {
+    int nl = t.indexOf('\n', pos);
+    String line = t.substring(pos, nl == -1 ? t.length() : nl);
+    line.trim();
+    int eq = line.indexOf('=');
+    if (eq > 0) {
+      String nm = line.substring(0, eq);  nm.trim();
+      String host = line.substring(eq + 1); host.trim();
+      if (nm.length() && host.length()) {
+        PrinterInfo& p = printers[printerCount++];
+        memset(&p, 0, sizeof(p));
+        copyStr(p.name, sizeof(p.name), nm);
+        copyStr(p.host, sizeof(p.host), host);
+        strcpy(p.state, "...");
+        p.leftMin = -1;
+      }
+    }
+    if (nl == -1) break;
+    pos = nl + 1;
+  }
+}
+
+void loadExtras() {
+  prefs.begin("kunzx", /*readOnly=*/true);
+  String pr = prefs.getString("printers",  KX_DEFAULT_PRINTERS);
+  String cl = prefs.getString("checklist", KX_DEFAULT_CHECKLIST);
+  cfgRemindHour = prefs.getInt("remindHr", KX_DEFAULT_REMIND_HR);
+  prefs.end();
+  copyStr(cfgPrinters,  sizeof(cfgPrinters),  pr);
+  copyStr(cfgChecklist, sizeof(cfgChecklist), cl);
+  parsePrinters();
+  Serial.printf("[KX] %d printers, remind hour %d\n", printerCount, cfgRemindHour);
+}
+
+void saveExtras(const String& printersTxt, const String& checklistTxt, int remindHr) {
+  String pr = printersTxt;  pr.replace("\r", ""); pr.trim();
+  String cl = checklistTxt; cl.replace("\r", ""); cl.trim();
+  if (pr.length() >= sizeof(cfgPrinters))  pr = pr.substring(0, sizeof(cfgPrinters) - 1);
+  if (cl.length() >= sizeof(cfgChecklist)) cl = cl.substring(0, sizeof(cfgChecklist) - 1);
+  prefs.begin("kunzx", /*readOnly=*/false);
+  prefs.putString("printers",  pr);
+  prefs.putString("checklist", cl);
+  prefs.putInt("remindHr",     remindHr);
+  prefs.end();
+  Serial.printf("[KX] saved printers/checklist, remind hour %d\n", remindHr);
+}
+
+// ── printers (Moonraker) ──────────────────────
+void pollPrinter(int i) {
+  PrinterInfo& p = printers[i];
+  p.polled = true;
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(1200);
+  http.setTimeout(1500);
+  String url = String("http://") + p.host +
+    "/printer/objects/query?print_stats=state,print_duration&virtual_sdcard=progress"
+    "&extruder=temperature,target&heater_bed=temperature,target";
+  if (!http.begin(client, url)) { strcpy(p.state, "offline"); return; }
+  int code = http.GET();
+  if (code == 200) {
+    String body = http.getString();
+    StaticJsonDocument<1024> doc;
+    if (!deserializeJson(doc, body)) {
+      JsonObject st = doc["result"]["status"];
+      const char* s = st["print_stats"]["state"] | "unknown";
+      strncpy(p.state, s, sizeof(p.state) - 1); p.state[sizeof(p.state) - 1] = '\0';
+      float dur  = st["print_stats"]["print_duration"] | 0.0f;
+      p.progress = st["virtual_sdcard"]["progress"]    | 0.0f;
+      p.nozzle   = st["extruder"]["temperature"]       | 0.0f;
+      p.nozzleT  = st["extruder"]["target"]            | 0.0f;
+      p.bed      = st["heater_bed"]["temperature"]     | 0.0f;
+      p.bedT     = st["heater_bed"]["target"]          | 0.0f;
+      p.leftMin  = (p.progress > 0.01f && dur > 60.0f)
+                   ? (long)(dur * (1.0f - p.progress) / p.progress / 60.0f) : -1;
+    } else {
+      strcpy(p.state, "unknown");
+    }
+  } else if (code == 503) {
+    strcpy(p.state, "klipper");     // Moonraker answers, Klipper not ready
+  } else {
+    strcpy(p.state, "offline");
+  }
+  http.end();
+}
+
+void pollAllPrinters() { for (int i = 0; i < printerCount; i++) pollPrinter(i); }
+
+bool printerBusy(const PrinterInfo& p) { return !strcmp(p.state, "printing") || !strcmp(p.state, "paused"); }
+bool printerHot(const PrinterInfo& p)  { return p.nozzle > 50 || p.bed > 45 || p.nozzleT > 0 || p.bedT > 0; }
+
+void fmtLeft(long m, char* buf, size_t n) {
+  if (m < 0) buf[0] = '\0';
+  else if (m >= 60) snprintf(buf, n, "%ldh%02ld", m / 60, m % 60);
+  else snprintf(buf, n, "%ldm", m);
+}
+
+void printerStatus(const PrinterInfo& p, char* buf, size_t n, uint16_t& col) {
+  char left[12]; fmtLeft(p.leftMin, left, sizeof(left));
+  int pct = (int)(p.progress * 100.0f + 0.5f);
+  if (!strcmp(p.state, "printing")) {
+    if (left[0]) snprintf(buf, n, "%d%%  %s left", pct, left); else snprintf(buf, n, "printing %d%%", pct);
+    col = TFT_CYAN;
+  } else if (!strcmp(p.state, "paused"))   { snprintf(buf, n, "paused %d%%", pct); col = TFT_YELLOW; }
+  else if (!strcmp(p.state, "complete"))   { snprintf(buf, n, printerHot(p) ? "done, cooling" : "done - free"); col = TFT_GREEN; }
+  else if (!strcmp(p.state, "standby") || !strcmp(p.state, "cancelled") || !strcmp(p.state, "ready")) {
+    if (printerHot(p)) { snprintf(buf, n, "free, heated"); col = COL_WARN; } else { snprintf(buf, n, "free"); col = TFT_GREEN; }
+  }
+  else if (!strcmp(p.state, "error"))      { snprintf(buf, n, "error"); col = TFT_RED; }
+  else if (!strcmp(p.state, "klipper"))    { snprintf(buf, n, "not ready"); col = TFT_RED; }
+  else if (!strcmp(p.state, "offline"))    { snprintf(buf, n, "offline"); col = TFT_DARKGREY; }
+  else                                     { snprintf(buf, n, "%s", p.state); col = TFT_DARKGREY; }
+}
+
+void drawPrinterRow(int i) {
+  if (uiMode != UI_MAIN || i >= printerCount) return;
+  int y = Y_PRN_TOP + i * PRN_ROW_H;
+  tft.fillRect(8, y, SCREEN_W - 16, PRN_ROW_H - 4, COL_BG);
+  char st[32]; uint16_t col = TFT_DARKGREY;
+  printerStatus(printers[i], st, sizeof(st), col);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_LIGHTGREY, COL_BG);
+  tft.drawString(printers[i].name, 12, y + 3, 2);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(col, COL_BG);
+  tft.drawString(st, SCREEN_W - 12, y + 3, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void drawPrinterPanel() {
+  if (uiMode != UI_MAIN) return;
+  for (int i = 0; i < printerCount; i++) drawPrinterRow(i);
+}
+
+// ── "open until" ──────────────────────────────
+int nowMinutes() {
+  if (!(ntpSynced && isTimeValid())) return -1;
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  return t->tm_hour * 60 + t->tm_min;
+}
+
+// Evening logic: times before 06:00 count as "after midnight" of the same evening.
+static int eveningMin(int m) { return m < 360 ? m + 1440 : m; }
+
+bool untilPassed() {
+  if (openUntilMin < 0) return false;
+  int now = nowMinutes();
+  if (now < 0) return false;
+  return eveningMin(now) >= eveningMin(openUntilMin);
+}
+
+String currentNote() {
+  if (openUntilMin == -2) return "open late";
+  if (openUntilMin >= 0 && !untilPassed()) {
+    char b[24]; snprintf(b, sizeof(b), "open until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
+    return b;
+  }
+  char note[32] = "open now";
+  if (ntpSynced && isTimeValid() && toggledAt != 0) {
+    time_t since = time(nullptr) - (time_t)((millis() - toggledAt) / 1000UL);
+    struct tm* t = localtime(&since);
+    if (t) strftime(note, sizeof(note), "open since %H:%M", t);
+  }
+  return note;
+}
+
+void drawUntilLabel() {
+  if (openUntilMin == -1) return;
+  char b[20];
+  if (openUntilMin == -2) snprintf(b, sizeof(b), "open late");
+  else snprintf(b, sizeof(b), "until %02d:%02d", (openUntilMin / 60) % 24, openUntilMin % 60);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_ON_BADGE);
+  tft.drawString(b, SCREEN_W - 22, Y_BADGE_TOP + Y_BADGE_H - 20, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void computePickerOptions() {
+  static const int hours[] = {18, 20, 22, 24, 26};   // 24 = 00:00, 26 = 02:00
+  int now = nowMinutes();
+  int n = now < 0 ? -1 : eveningMin(now);
+  int k = 0;
+  for (int i = 0; i < 5 && k < 3; i++) {
+    int hm = hours[i] * 60;
+    if (n < 0 ? hours[i] >= 20 : hm >= n + 45) pickerOpts[k++] = hm % 1440;
+  }
+  while (k < 3) pickerOpts[k++] = -1;
+}
+
+#define PK_Y   152
+#define PK_H    46
+#define PK_W    70
+#define PK_GAP  76
+
+void drawPicker() {
+  tft.fillRect(0, Y_ELAPSED_TOP + 12, SCREEN_W, SCREEN_H - (Y_ELAPSED_TOP + 12), COL_BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  tft.drawString("Open until? (tap)", 12, 128, 2);
+  for (int i = 0; i < 4; i++) {
+    int x = 10 + i * PK_GAP;
+    char lbl[8];
+    if (i < 3) { if (pickerOpts[i] < 0) continue; snprintf(lbl, sizeof(lbl), "%02d:%02d", pickerOpts[i] / 60, pickerOpts[i] % 60); }
+    else strcpy(lbl, "late");
+    tft.fillRoundRect(x, PK_Y, PK_W, PK_H, 6, 0x18E3);
+    tft.drawRoundRect(x, PK_Y, PK_W, PK_H, 6, TFT_CYAN);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_WHITE, 0x18E3);
+    tft.drawString(lbl, x + PK_W / 2, PK_Y + PK_H / 2, 4);
+  }
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_DARKGREY, COL_BG);
+  tft.drawString("no tap: kunz.im shows \"open since\"", 12, PK_Y + PK_H + 8, 1);
+  tft.drawString("tap OPEN later to change", 12, PK_Y + PK_H + 20, 1);
+}
+
+void exitToMain() {
+  uiMode = UI_MAIN;
+  setLED(toggleState);
+  ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
+  dimmed = false;
+  lastActivityAt = millis();
+  drawFrame(toggleState);
+  invalidateLiveCache();
+  updateLiveZones();
+}
+
+void enterPicker() {
+  computePickerOptions();
+  uiMode = UI_PICKER;
+  uiModeAt = millis();
+  drawPicker();
+}
+
+void pickerTouch(int x, int y) {
+  if (y < PK_Y - 6 || y > PK_Y + PK_H + 6) return;
+  int idx = (x - 10) / PK_GAP;
+  if (idx < 0 || idx > 3) return;
+  if (idx < 3) { if (pickerOpts[idx] < 0) return; openUntilMin = pickerOpts[idx]; }
+  else openUntilMin = -2;
+  Serial.printf("[KX] open until: %s\n", currentNote().c_str());
+  exitToMain();
+  if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+}
+
+// ── last-one-out checklist ────────────────────
+bool checklistWarn = false;
+int  checkItemsTop = 0;
+#define CK_ROW_H 22
+
+int checklistItems(String* out, int maxItems) {
+  String t = String(cfgChecklist);
+  int n = 0, pos = 0;
+  while (pos <= (int)t.length() && n < maxItems) {
+    int nl = t.indexOf('\n', pos);
+    String line = t.substring(pos, nl == -1 ? t.length() : nl);
+    line.trim();
+    if (line.length()) out[n++] = line;
+    if (nl == -1) break;
+    pos = nl + 1;
+  }
+  return n;
+}
+
+void drawCheckRow(int i, const String& text) {
+  int y = checkItemsTop + i * CK_ROW_H;
+  tft.fillRect(8, y, SCREEN_W - 16, CK_ROW_H - 2, COL_BG);
+  tft.drawRect(12, y + 3, 14, 14, TFT_LIGHTGREY);
+  if (checkTicked[i]) tft.fillRect(15, y + 6, 8, 8, TFT_GREEN);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(checkTicked[i] ? TFT_GREEN : TFT_WHITE, COL_BG);
+  tft.drawString(text, 34, y + 3, 2);
+}
+
+void drawChecklist() {
+  tft.fillScreen(COL_BG);
+  // printer warnings first
+  String warn[MAX_PRINTERS]; int nw = 0;
+  for (int i = 0; i < printerCount; i++) {
+    const PrinterInfo& p = printers[i];
+    char b[64], left[12];
+    fmtLeft(p.leftMin, left, sizeof(left));
+    if (printerBusy(p)) {
+      if (left[0]) snprintf(b, sizeof(b), "! %s still printing %d%% (%s left)", p.name, (int)(p.progress * 100 + 0.5f), left);
+      else snprintf(b, sizeof(b), "! %s still printing", p.name);
+      warn[nw++] = b;
+    } else if (printerHot(p)) {
+      snprintf(b, sizeof(b), "! %s still hot: nozzle %dC, bed %dC", p.name, (int)p.nozzle, (int)p.bed);
+      warn[nw++] = b;
+    }
+  }
+  checklistWarn = nw > 0;
+  tft.fillRect(0, 0, SCREEN_W, 34, checklistWarn ? TFT_MAROON : COL_TOPBAR);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE, checklistWarn ? TFT_MAROON : COL_TOPBAR);
+  tft.drawString("Last one out?", 10, 5, 4);
+  int y = 40;
+  if (nw == 0) {
+    tft.setTextColor(TFT_GREEN, COL_BG);
+    tft.drawString(printerCount ? "Printers: idle and cool" : "Check the printers are off", 12, y, 2);
+    y += 20;
+  } else {
+    for (int i = 0; i < nw; i++) {
+      tft.setTextColor(warn[i].indexOf("printing") > 0 ? TFT_RED : COL_WARN, COL_BG);
+      tft.drawString(warn[i], 12, y, 2);
+      y += 18;
+    }
+  }
+  checkItemsTop = y + 6;
+  String items[8];
+  checkCount = checklistItems(items, 8);
+  int fit = (200 - checkItemsTop) / CK_ROW_H;
+  if (checkCount > fit) checkCount = fit;
+  for (int i = 0; i < checkCount; i++) drawCheckRow(i, items[i]);
+  tft.fillRoundRect(SCREEN_W - 92, SCREEN_H - 34, 82, 28, 6, 0x0340);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, 0x0340);
+  tft.drawString("DONE", SCREEN_W - 51, SCREEN_H - 20, 2);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_DARKGREY, COL_BG);
+  tft.drawString("tap items to tick", 12, SCREEN_H - 24, 1);
+}
+
+void enterChecklist() {
+  uiMode = UI_CHECKLIST;
+  uiModeAt = millis();
+  for (int i = 0; i < 8; i++) checkTicked[i] = false;
+  drawSplash("Checking the printers...");
+  pollAllPrinters();
+  drawChecklist();
+}
+
+void checklistTouch(int x, int y) {
+  if (x > SCREEN_W - 100 && y > SCREEN_H - 40) { exitToMain(); return; }
+  if (y >= checkItemsTop && y < checkItemsTop + checkCount * CK_ROW_H) {
+    int i = (y - checkItemsTop) / CK_ROW_H;
+    checkTicked[i] = !checkTicked[i];
+    String items[8]; checklistItems(items, 8);
+    drawCheckRow(i, items[i]);
+    uiModeAt = millis();
+  }
+}
+
+// ── still-open reminder ───────────────────────
+bool sendTelegramFirstChat(const String& text) {
+  String ids = String(cfgChatIds);
+  int comma = ids.indexOf(',');
+  String id = ids.substring(0, comma == -1 ? ids.length() : comma);
+  id.trim();
+  if (!bot || id.length() == 0) return false;
+  bool ok = bot->sendMessage(id.c_str(), text, "");
+  Serial.printf("[KX] reminder → %s: %s\n", id.c_str(), ok ? "OK" : "FAILED");
+  return ok;
+}
+
+void drawReminder() {
+  tft.fillScreen(TFT_MAROON);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, TFT_MAROON);
+  tft.drawString("Still open?", SCREEN_W / 2, 80, 4);
+  tft.drawString("If everyone has left,", SCREEN_W / 2, 124, 2);
+  tft.drawString("flip the switch to CLOSED.", SCREEN_W / 2, 144, 2);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_MAROON);
+  tft.drawString("tap to dismiss", SCREEN_W / 2, 200, 1);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void checkReminder() {
+  if (cfgRemindHour < 0 || !toggleState || uiMode != UI_MAIN || !(ntpSynced && isTimeValid())) return;
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  if (t->tm_hour != cfgRemindHour || t->tm_min >= 30 || remindedYday == t->tm_yday) return;
+  remindedYday = t->tm_yday;
+  uiMode = UI_REMINDER;
+  uiModeAt = millis();
+  drawReminder();
+  char msg[160];
+  snprintf(msg, sizeof(msg), "Still open at %02d:%02d? If everyone has left, please flip the switch at the door to CLOSED.",
+           t->tm_hour, t->tm_min);
+  sendTelegramFirstChat(msg);
+}
+
+// ── glue ──────────────────────────────────────
+void handleTouch(int x, int y) {
+  switch (uiMode) {
+    case UI_PICKER:    pickerTouch(x, y); break;
+    case UI_CHECKLIST: checklistTouch(x, y); break;
+    case UI_REMINDER:  exitToMain(); break;
+    case UI_MAIN:
+      if (toggleState && y >= Y_BADGE_TOP && y <= Y_BADGE_TOP + Y_BADGE_H) enterPicker();
+      break;
+  }
+}
+
+void onToggled(bool nowOpen) {
+  openUntilMin = -1;
+  if (nowOpen) enterPicker();
+  else enterChecklist();
+}
+
+void kunzExtrasTick() {
+  unsigned long now = millis();
+
+  // touch, edge-detected; the first tap on a dimmed screen only wakes it
+  static bool wasTouched = false;
+  bool touched = ts.touched();
+  if (touched && !wasTouched) {
+    lastActivityAt = now;
+    if (dimmed) {
+      ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
+      dimmed = false;
+    } else {
+      int x, y; getTouchXY(x, y);
+      handleTouch(x, y);
+    }
+  }
+  wasTouched = touched;
+
+  // views time out back to the main screen; keep the screen awake while one is up
+  if (uiMode == UI_PICKER    && now - uiModeAt > 45000UL)  exitToMain();
+  if (uiMode == UI_CHECKLIST && now - uiModeAt > 120000UL) exitToMain();
+  if (uiMode != UI_MAIN) lastActivityAt = now;
+
+  // blink: reminder (screen + red LED), checklist with a printer warning (red LED)
+  static unsigned long lastBlink = 0;
+  static bool blinkOn = false;
+  if ((uiMode == UI_REMINDER || (uiMode == UI_CHECKLIST && checklistWarn)) && now - lastBlink >= 450) {
+    lastBlink = now;
+    blinkOn = !blinkOn;
+    digitalWrite(LED_GREEN, HIGH);
+    digitalWrite(LED_BLUE,  HIGH);
+    digitalWrite(LED_RED,   blinkOn ? LOW : HIGH);
+    if (uiMode == UI_REMINDER) ledcWrite(BL_PWM_CHANNEL, blinkOn ? cfgBlFull : cfgBlDim);
+  }
+
+  // printer status: one printer every 10 s, round robin
+  static unsigned long lastPoll = 0;
+  static int nextPrinter = 0;
+  if (printerCount > 0 && (uiMode == UI_MAIN || uiMode == UI_PICKER) && now - lastPoll >= 10000UL) {
+    lastPoll = now;
+    int i = nextPrinter;
+    nextPrinter = (nextPrinter + 1) % printerCount;
+    pollPrinter(i);
+    drawPrinterRow(i);
+  }
+
+  // the "open until" time has passed: back to "open since …" on the screen and on kunz.im
+  if (toggleState && openUntilMin >= 0 && untilPassed()) {
+    openUntilMin = -1;
+    if (uiMode == UI_MAIN) { drawFrame(toggleState); invalidateLiveCache(); updateLiveZones(); }
+    if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+  }
+
+  checkReminder();
 }
 
 // ─────────────────────────────────────────────
@@ -1043,12 +1579,15 @@ void loop() {
 
   if (otaInProgress) return;
 
-  // 1-second clock/elapsed tick
+  // 1-second clock/elapsed tick (not while a full-screen view is up)
   static unsigned long lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
-    updateLiveZones();
+    if (uiMode == UI_MAIN || uiMode == UI_PICKER) updateLiveZones();
   }
+
+  // Printers, touch, "open until" picker, closing checklist, still-open reminder
+  kunzExtrasTick();
 
   // Periodic Cloudflare Queue publish
   static unsigned long lastCfSend = 0;
@@ -1058,21 +1597,13 @@ void loop() {
     sendToCloudflareQueue(toggleState);
   }
 
-  // Backlight dimming after inactivity
-  static bool dimmed = false;
+  // Backlight dimming after inactivity (touch wake is handled in kunzExtrasTick)
   if (!dimmed && millis() - lastActivityAt >= get_value()) {
     Serial.printf("[DIM] Dimming backlight after %lu ms of inactivity\n", millis() - lastActivityAt);
     ledcWrite(BL_PWM_CHANNEL, cfgBlDim);
     dimmed = true;
   }
 
-  // Wake screen on touch
-  if (dimmed && ts.touched()) {
-    Serial.println("[DIM] Waking backlight (touch)");
-    ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
-    dimmed = false;
-    lastActivityAt = millis();
-  }
 
   // Physical latching switch on cfgBtnPin: LOW = OPEN, HIGH = CLOSED
   static bool lastPinVal = HIGH;
@@ -1127,6 +1658,9 @@ void loop() {
     sendToCloudflareQueue(toggleState);
     lastCfSend = millis();  // reset periodic timer so we don't double-send
   }
+
+  // OPEN → "open until?" picker; CLOSED → last-one-out checklist with live printer check
+  onToggled(toggleState);
 }
 
 /*
