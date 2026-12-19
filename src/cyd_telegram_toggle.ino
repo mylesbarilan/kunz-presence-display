@@ -37,11 +37,16 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <ArduinoOTA.h>
+#include <Update.h>
 #include <time.h>
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <UniversalTelegramBot.h>
 #include <ArduinoJson.h>
+
+#ifndef KUNZ_FW
+#define KUNZ_FW "unknown"           // set by kunz_version.py (git describe)
+#endif
 
 // ─────────────────────────────────────────────
 // USER CONFIGURATION (compile-time defaults)
@@ -213,6 +218,7 @@ void saveExtras(const String& printersTxt, const String& closeMsgTxt, int remind
 void drawPrinterPanel();
 void drawPrinterRow(int i);
 void drawUntilLabel();
+void exitToMain();
 String currentNote();
 void kunzExtrasTick();
 void onToggled(bool nowOpen);
@@ -421,12 +427,14 @@ static const char CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
 
     <button type="submit">Save &amp; Restart</button>
   </form>
+  <p class="hint">Firmware %KUNZFW% &middot; <a href="/update">update over Wi-Fi</a></p>
 </div>
 </body>
 </html>)rawhtml";
 
 void handleConfigRoot() {
   String page = FPSTR(CONFIG_HTML);
+  page.replace("%KUNZFW%", KUNZ_FW);
   page.replace("%WIFISSID%", String(cfgWifiSsid));
   page.replace("%WIFIPASS%", String(cfgWifiPass));
   page.replace("%TOKEN%",   String(cfgBotToken));
@@ -569,9 +577,115 @@ void handleConfigSave() {
   ESP.restart();
 }
 
+// ─────────────────────────────────────────────
+// Firmware update over Wi-Fi: http://<box>/update
+// Upload firmware.bin (.pio/build/cyd/firmware.bin) from a laptop on the Kunz network. ArduinoOTA does not
+// work here: the box is on the IoT VLAN, which may not open connections back to other VLANs, and ArduinoOTA
+// needs that. Settings (NVS) are kept. Only an app image is accepted (bootloader/partition files are refused),
+// and a failed or cut-off upload leaves the running firmware in place.
+// ─────────────────────────────────────────────
+
+static const char UPDATE_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Presence box &middot; update</title>
+<style>body{font-family:system-ui,sans-serif;background:#0a0b0d;color:#e8e8ea;max-width:520px;margin:30px auto;padding:0 16px}
+h2{margin:0 0 8px}p{color:#9a9aa2;line-height:1.45}code{color:#e8e8ea}input,button{font-size:16px;margin:10px 0}
+button{background:#ff4dd6;color:#0a0b0d;border:0;padding:10px 18px;font-weight:700;cursor:pointer}
+progress{width:100%;height:18px}a{color:#ff4dd6}#s{color:#e8e8ea}</style></head><body>
+<h2>Firmware update</h2>
+<p>Running <b>%KUNZFW%</b>. Pick a <code>firmware.bin</code> built for this box (PlatformIO: <code>.pio/build/cyd/firmware.bin</code>). Settings are kept. The box restarts when it is done (about 30 s).</p>
+<form id="f" method="POST" action="/update" enctype="multipart/form-data">
+<input type="file" name="firmware" accept=".bin" required><br><button>Upload</button></form>
+<progress id="p" value="0" max="100" hidden></progress><p id="s"></p>
+<p><a href="/">&larr; settings</a></p>
+<script>
+document.getElementById('f').onsubmit=function(e){e.preventDefault();
+ var x=new XMLHttpRequest(),p=document.getElementById('p'),s=document.getElementById('s');
+ p.hidden=false;s.textContent='Uploading...';
+ x.upload.onprogress=function(e){if(e.lengthComputable)p.value=e.loaded*100/e.total;};
+ x.onload=function(){s.textContent=x.responseText;if(x.status==200)setTimeout(function(){location.href='/update';},30000);};
+ x.onerror=function(){s.textContent='Upload failed: the connection dropped. The box keeps its current firmware.';};
+ x.open('POST','/update');x.send(new FormData(this));};
+</script></body></html>)rawhtml";
+
+bool   otaWebOk    = false;
+size_t otaWebBytes = 0;
+String otaWebErr   = "";
+
+void handleUpdatePage() {
+  String page = FPSTR(UPDATE_HTML);
+  page.replace("%KUNZFW%", String(KUNZ_FW) + " (built " __DATE__ " " __TIME__ ")");
+  webServer.send(200, "text/html", page);
+}
+
+void otaWebFail(const String& why) {
+  if (Update.isRunning()) Update.abort();
+  if (otaWebOk) Serial.printf("[OTA] web update refused: %s\n", why.c_str());
+  otaWebOk = false;
+  if (!otaWebErr.length()) otaWebErr = why;
+}
+
+void handleUpdateUpload() {
+  HTTPUpload& up = webServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    Serial.printf("[OTA] web upload: %s\n", up.filename.c_str());
+    otaInProgress = true;
+    otaWebBytes = 0;
+    otaWebErr = "";
+    otaWebOk = Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
+    if (!otaWebOk) otaWebErr = String("cannot start: ") + Update.errorString();
+    ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
+    dimmed = false;
+    drawSplash("Updating firmware...");
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    // an app image has the app descriptor magic 0xABCD5432 at offset 32 (bootloader.bin does not)
+    if (otaWebOk && otaWebBytes == 0 &&
+        (up.currentSize < 36 || up.buf[0] != 0xE9 || up.buf[32] != 0x32 || up.buf[33] != 0x54 ||
+         up.buf[34] != 0xCD || up.buf[35] != 0xAB))
+      otaWebFail("not an app firmware.bin for this box");
+    if (otaWebOk && Update.write(up.buf, up.currentSize) != up.currentSize)
+      otaWebFail(String("write failed: ") + Update.errorString());
+    size_t before = otaWebBytes;
+    otaWebBytes += up.currentSize;
+    if (otaWebOk && otaWebBytes / 65536 != before / 65536) {
+      char b[24]; snprintf(b, sizeof(b), "%u KB", (unsigned)(otaWebBytes / 1024));
+      tft.setTextSize(1);
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+      tft.fillRect(0, 140, SCREEN_W, 20, TFT_BLACK);
+      tft.drawString(b, SCREEN_W / 2, 150, 2);
+      tft.setTextDatum(TL_DATUM);
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (otaWebOk && otaWebBytes < 300000) otaWebFail("file too small for this box's firmware");
+    if (otaWebOk && !Update.end(true)) otaWebFail(String("check failed: ") + Update.errorString());
+    Serial.printf("[OTA] web upload %u bytes: %s\n", (unsigned)otaWebBytes, otaWebOk ? "OK" : otaWebErr.c_str());
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaWebFail("upload cut off");
+  }
+}
+
+void handleUpdateDone() {
+  webServer.sendHeader("Connection", "close");
+  if (otaWebOk && otaWebBytes > 0) {
+    webServer.send(200, "text/plain", "Update OK (" + String((unsigned)(otaWebBytes / 1024)) +
+                   " KB). The box restarts now; this page reloads in 30 s.");
+    drawSplash("Update OK, restarting...");
+    delay(1000);
+    ESP.restart();
+  }
+  String why = otaWebErr.length() ? otaWebErr : String("no file received");
+  webServer.send(400, "text/plain", "Update FAILED: " + why + ". The box keeps its current firmware.");
+  otaWebOk = false;
+  otaInProgress = false;
+  exitToMain();
+}
+
 void setupWebServer() {
   webServer.on("/",     HTTP_GET,  handleConfigRoot);
   webServer.on("/save", HTTP_POST, handleConfigSave);
+  webServer.on("/update", HTTP_GET,  handleUpdatePage);
+  webServer.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   webServer.begin();
   Serial.printf("[WEB] Config server at http://%s/\n",
                 WiFi.localIP().toString().c_str());
@@ -1685,6 +1799,7 @@ void startAPMode() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("[Init] Kunz firmware %s\n", KUNZ_FW);
 
   pinMode(LED_RED,   OUTPUT); digitalWrite(LED_RED,   HIGH);
   pinMode(LED_GREEN, OUTPUT); digitalWrite(LED_GREEN, HIGH);
